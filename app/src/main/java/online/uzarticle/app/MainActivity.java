@@ -16,8 +16,8 @@ import android.webkit.CookieManager;
 import android.webkit.JavascriptInterface;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
+import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
-import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
@@ -32,7 +32,6 @@ import androidx.appcompat.app.AppCompatActivity;
 import androidx.biometric.BiometricManager;
 import androidx.biometric.BiometricPrompt;
 import androidx.core.content.ContextCompat;
-import androidx.webkit.WebViewAssetLoader;
 
 import org.json.JSONObject;
 
@@ -44,11 +43,8 @@ import java.util.concurrent.Executors;
 
 public class MainActivity extends AppCompatActivity {
 
-    private static final String ASSET_HOST = "appassets.androidplatform.net";
-    private static final String LOCAL_START_URL = "https://" + ASSET_HOST + "/assets/www/index.html";
+    private static final String DEFAULT_START_URL = "https://uzarticle.online";
     private static final String REMOTE_CONFIG_URL = "https://api.uzarticle.online/v1/app-config";
-    private static final String SEC_PREFS = "article_security";
-    private static final String KEY_BIO = "biometric_enabled";
 
     private WebView webView;
     private LinearLayout remoteBanner;
@@ -61,8 +57,11 @@ public class MainActivity extends AppCompatActivity {
 
     private ValueCallback<Uri[]> filePathCallback;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private String activeStartUrl = DEFAULT_START_URL;
+    private boolean pageHasError = false;
     private boolean unlockedThisSession = false;
-    private WebViewAssetLoader assetLoader;
+    private static final String SEC_PREFS = "article_security";
+    private static final String KEY_BIO = "biometric_enabled";
 
     private final ActivityResultLauncher<Intent> fileChooserLauncher =
             registerForActivityResult(new ActivityResultContracts.StartActivityForResult(), result -> {
@@ -100,14 +99,12 @@ public class MainActivity extends AppCompatActivity {
         overlayMessage = findViewById(R.id.overlayMessage);
         overlayRetryBtn = findViewById(R.id.overlayRetryBtn);
 
-        assetLoader = new WebViewAssetLoader.Builder()
-                .addPathHandler("/assets/", new WebViewAssetLoader.AssetsPathHandler(this))
-                .build();
-
         remoteBannerClose.setOnClickListener(v -> remoteBanner.setVisibility(View.GONE));
         overlayRetryBtn.setOnClickListener(v -> {
+            pageHasError = false;
             overlayPanel.setVisibility(View.GONE);
-            webView.loadUrl(LOCAL_START_URL);
+            applyCacheMode();
+            webView.loadUrl(activeStartUrl);
             fetchRemoteConfig();
         });
 
@@ -125,7 +122,7 @@ public class MainActivity extends AppCompatActivity {
         s.setMediaPlaybackRequiresUserGesture(false);
         s.setSupportMultipleWindows(false);
         s.setAllowFileAccess(true);
-        s.setCacheMode(WebSettings.LOAD_DEFAULT);
+        applyCacheMode();
 
         webView.addJavascriptInterface(new ArticleJsBridge(), "ArticleApp");
 
@@ -134,21 +131,6 @@ public class MainActivity extends AppCompatActivity {
         cm.setAcceptThirdPartyCookies(webView, true);
 
         webView.setWebViewClient(new WebViewClient() {
-            @Override
-            public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
-                Uri uri = request.getUrl();
-                if (ASSET_HOST.equals(uri.getHost())) {
-                    WebResourceResponse res = assetLoader.shouldInterceptRequest(uri);
-                    if (res != null) return res;
-                    // SPA client-side route fallback to local index.html
-                    String path = uri.getPath() == null ? "" : uri.getPath();
-                    if (!path.contains(".")) {
-                        return assetLoader.shouldInterceptRequest(Uri.parse(LOCAL_START_URL));
-                    }
-                }
-                return super.shouldInterceptRequest(view, request);
-            }
-
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
                 Uri uri = request.getUrl();
@@ -163,24 +145,32 @@ public class MainActivity extends AppCompatActivity {
                     openExternal(uri);
                     return true;
                 }
-                if (ASSET_HOST.equals(host)) {
-                    return false;
-                }
                 return false;
             }
 
             @Override
             public void onLoadResource(WebView view, String url) {
                 super.onLoadResource(view, url);
-                if (url != null && !url.startsWith("https://" + ASSET_HOST)) {
-                    DataTracker.recordResource(MainActivity.this, url);
-                }
+                DataTracker.recordResource(MainActivity.this, url);
             }
 
             @Override
             public void onPageFinished(WebView view, String url) {
                 CookieManager.getInstance().flush();
+                injectNativeSelectionCss(view);
                 DataTracker.syncTraffic(MainActivity.this);
+                if (!pageHasError && overlayPanel.getVisibility() == View.VISIBLE
+                        && !"Maintenance".equals(overlayTitle.getText().toString())) {
+                    overlayPanel.setVisibility(View.GONE);
+                }
+            }
+
+            @Override
+            public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
+                if (request.isForMainFrame()) {
+                    pageHasError = true;
+                    showOverlay("No internet connection", "Please check your connection and tap Retry.", true);
+                }
             }
         });
 
@@ -202,7 +192,7 @@ public class MainActivity extends AppCompatActivity {
         if (savedInstanceState != null) {
             webView.restoreState(savedInstanceState);
         } else {
-            webView.loadUrl(LOCAL_START_URL);
+            webView.loadUrl(activeStartUrl);
         }
 
         fetchRemoteConfig();
@@ -219,6 +209,15 @@ public class MainActivity extends AppCompatActivity {
     protected void onPause() {
         DataTracker.syncTraffic(this);
         super.onPause();
+    }
+
+    private void applyCacheMode() {
+        WebSettings s = webView.getSettings();
+        if (isNetworkAvailable()) {
+            s.setCacheMode(WebSettings.LOAD_DEFAULT);
+        } else {
+            s.setCacheMode(WebSettings.LOAD_CACHE_ELSE_NETWORK);
+        }
     }
 
     private boolean isNetworkAvailable() {
@@ -301,12 +300,12 @@ public class MainActivity extends AppCompatActivity {
             int latestCode = upd.optInt("latest_version_code", BuildConfig.VERSION_CODE);
             String latestName = upd.optString("latest_version_name", "New Version");
             String notes = upd.optString("notes", "A new version of Article is ready.");
-            String apkUrl = upd.optString("apk_url", "https://uzarticle.online");
+            String apkUrl = upd.optString("apk_url", DEFAULT_START_URL);
             boolean force = upd.optBoolean("force", false);
 
             if (latestCode > BuildConfig.VERSION_CODE && !apkUrl.isEmpty()) {
                 AlertDialog.Builder b = new AlertDialog.Builder(this)
-                        .setTitle("Update available (" + nameOrDefault(latestName) + ")")
+                        .setTitle("Update available (" + latestName + ")")
                         .setMessage(notes)
                         .setPositiveButton("Update", (d, w) -> openExternal(Uri.parse(apkUrl)));
                 if (!force) {
@@ -317,55 +316,6 @@ public class MainActivity extends AppCompatActivity {
                 b.show();
             }
         }
-    }
-
-    private String nameOrDefault(String v) {
-        return (v == null || v.isEmpty()) ? "New" : v;
-    }
-
-    private boolean isBiometricAvailableInternal() {
-        BiometricManager bm = BiometricManager.from(this);
-        int res = bm.canAuthenticate(
-                BiometricManager.Authenticators.BIOMETRIC_WEAK |
-                BiometricManager.Authenticators.DEVICE_CREDENTIAL
-        );
-        return res == BiometricManager.BIOMETRIC_SUCCESS;
-    }
-
-    private boolean isBiometricEnabledInternal() {
-        return getSharedPreferences(SEC_PREFS, Context.MODE_PRIVATE).getBoolean(KEY_BIO, false);
-    }
-
-    private void maybePromptBiometric() {
-        if (unlockedThisSession || !isBiometricEnabledInternal() || !isBiometricAvailableInternal()) {
-            return;
-        }
-        webView.setVisibility(View.INVISIBLE);
-        BiometricPrompt prompt = new BiometricPrompt(
-                this,
-                ContextCompat.getMainExecutor(this),
-                new BiometricPrompt.AuthenticationCallback() {
-                    @Override
-                    public void onAuthenticationSucceeded(@NonNull BiometricPrompt.AuthenticationResult result) {
-                        unlockedThisSession = true;
-                        webView.setVisibility(View.VISIBLE);
-                    }
-
-                    @Override
-                    public void onAuthenticationError(int errorCode, @NonNull CharSequence errString) {
-                        finish();
-                    }
-                }
-        );
-        BiometricPrompt.PromptInfo info = new BiometricPrompt.PromptInfo.Builder()
-                .setTitle("Unlock Article")
-                .setSubtitle("Verify your identity to continue")
-                .setAllowedAuthenticators(
-                        BiometricManager.Authenticators.BIOMETRIC_WEAK |
-                        BiometricManager.Authenticators.DEVICE_CREDENTIAL
-                )
-                .build();
-        prompt.authenticate(info);
     }
 
     public class ArticleJsBridge {
@@ -453,10 +403,66 @@ public class MainActivity extends AppCompatActivity {
                 Intent i = new Intent(Intent.ACTION_SEND);
                 i.setType("text/plain");
                 i.putExtra(Intent.EXTRA_SUBJECT, title == null ? "Article" : title);
-                i.putExtra(Intent.EXTRA_TEXT, text == null ? "https://uzarticle.online" : text);
+                i.putExtra(Intent.EXTRA_TEXT, text == null ? DEFAULT_START_URL : text);
                 startActivity(Intent.createChooser(i, "Share"));
             });
         }
+    }
+
+    private boolean isBiometricAvailableInternal() {
+        BiometricManager bm = BiometricManager.from(this);
+        int res = bm.canAuthenticate(
+                BiometricManager.Authenticators.BIOMETRIC_WEAK |
+                BiometricManager.Authenticators.DEVICE_CREDENTIAL
+        );
+        return res == BiometricManager.BIOMETRIC_SUCCESS;
+    }
+
+    private boolean isBiometricEnabledInternal() {
+        return getSharedPreferences(SEC_PREFS, Context.MODE_PRIVATE).getBoolean(KEY_BIO, false);
+    }
+
+    private void maybePromptBiometric() {
+        if (unlockedThisSession || !isBiometricEnabledInternal() || !isBiometricAvailableInternal()) {
+            return;
+        }
+        webView.setVisibility(View.INVISIBLE);
+        BiometricPrompt prompt = new BiometricPrompt(
+                this,
+                ContextCompat.getMainExecutor(this),
+                new BiometricPrompt.AuthenticationCallback() {
+                    @Override
+                    public void onAuthenticationSucceeded(@NonNull BiometricPrompt.AuthenticationResult result) {
+                        unlockedThisSession = true;
+                        webView.setVisibility(View.VISIBLE);
+                    }
+
+                    @Override
+                    public void onAuthenticationError(int errorCode, @NonNull CharSequence errString) {
+                        finish();
+                    }
+                }
+        );
+        BiometricPrompt.PromptInfo info = new BiometricPrompt.PromptInfo.Builder()
+                .setTitle("Unlock Article")
+                .setSubtitle("Verify your identity to continue")
+                .setAllowedAuthenticators(
+                        BiometricManager.Authenticators.BIOMETRIC_WEAK |
+                        BiometricManager.Authenticators.DEVICE_CREDENTIAL
+                )
+                .build();
+        prompt.authenticate(info);
+    }
+
+    private void injectNativeSelectionCss(WebView view) {
+        String js = "(function(){"
+                + "if(document.getElementById('article-native-select'))return;"
+                + "var st=document.createElement('style');"
+                + "st.id='article-native-select';"
+                + "st.textContent='body,button,nav,header,footer,aside,[role=\"button\"],.btn,.badge,.bottom-nav,.topbar{-webkit-user-select:none!important;user-select:none!important;-webkit-touch-callout:none!important;}input,textarea,[contenteditable=\"true\"],article,.prose,.reading-passage,.lesson-content,.selectable,.chat-bubble,.message-text,pre,code{-webkit-user-select:text!important;user-select:text!important;-webkit-touch-callout:default!important;}';"
+                + "document.head.appendChild(st);"
+                + "})();";
+        view.evaluateJavascript(js, null);
     }
 
     private void openExternal(Uri uri) {
