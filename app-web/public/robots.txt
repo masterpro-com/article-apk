@@ -1,0 +1,9 @@
+User-agent: *
+Allow: /
+Disallow: /admin
+Disallow: /api/
+Disallow: /wallet
+Disallow: /settings
+Disallow: /oauth/
+
+Sitemap: https://uzarticle.online/sitemap.xml

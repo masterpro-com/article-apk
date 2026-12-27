@@ -1,69 +1,218 @@
 package online.uzarticle.app;
 
+import android.annotation.SuppressLint;
 import android.app.AlertDialog;
 import android.content.Context;
 import android.content.Intent;
 import android.graphics.Color;
-import android.graphics.Typeface;
 import android.net.ConnectivityManager;
 import android.net.NetworkCapabilities;
 import android.net.Uri;
 import android.os.Bundle;
-import android.view.Gravity;
+import android.os.Handler;
+import android.os.Looper;
 import android.view.View;
+import android.webkit.CookieManager;
+import android.webkit.JavascriptInterface;
+import android.webkit.ValueCallback;
+import android.webkit.WebChromeClient;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
+import android.webkit.WebSettings;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
+import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.TextView;
-import android.widget.Toast;
 
+import androidx.activity.result.ActivityResultLauncher;
+import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.annotation.NonNull;
 import androidx.appcompat.app.AppCompatActivity;
 import androidx.biometric.BiometricManager;
 import androidx.biometric.BiometricPrompt;
 import androidx.core.content.ContextCompat;
+import androidx.webkit.WebViewAssetLoader;
 
-import org.json.JSONArray;
 import org.json.JSONObject;
+
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.util.concurrent.Executors;
 
 public class MainActivity extends AppCompatActivity {
 
+    private static final String ASSET_HOST = "appassets.androidplatform.net";
+    private static final String LOCAL_START_URL = "https://" + ASSET_HOST + "/assets/www/index.html";
+    private static final String REMOTE_CONFIG_URL = "https://api.uzarticle.online/v1/app-config";
     private static final String SEC_PREFS = "article_security";
     private static final String KEY_BIO = "biometric_enabled";
 
-    private TextView headerTitle, headerStatus;
-    private TextView tabHome, tabArticles, tabMedia, tabSettings;
-    private LinearLayout contentContainer;
-    private String currentTab = "home";
-    private boolean unlockedThisSession = false;
+    private WebView webView;
+    private LinearLayout remoteBanner;
+    private TextView remoteBannerText;
+    private TextView remoteBannerClose;
+    private LinearLayout overlayPanel;
+    private TextView overlayTitle;
+    private TextView overlayMessage;
+    private Button overlayRetryBtn;
 
+    private ValueCallback<Uri[]> filePathCallback;
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private boolean unlockedThisSession = false;
+    private WebViewAssetLoader assetLoader;
+
+    private final ActivityResultLauncher<Intent> fileChooserLauncher =
+            registerForActivityResult(new ActivityResultContracts.StartActivityForResult(), result -> {
+                if (filePathCallback == null) return;
+                Uri[] results = null;
+                if (result.getResultCode() == RESULT_OK && result.getData() != null) {
+                    Intent data = result.getData();
+                    if (data.getClipData() != null) {
+                        int count = data.getClipData().getItemCount();
+                        results = new Uri[count];
+                        for (int i = 0; i < count; i++) {
+                            results[i] = data.getClipData().getItemAt(i).getUri();
+                        }
+                    } else if (data.getData() != null) {
+                        results = new Uri[]{ data.getData() };
+                    }
+                }
+                filePathCallback.onReceiveValue(results);
+                filePathCallback = null;
+            });
+
+    @SuppressLint("SetJavaScriptEnabled")
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         setContentView(R.layout.activity_main);
         DataTracker.syncTraffic(this);
 
-        headerTitle = findViewById(R.id.headerTitle);
-        headerStatus = findViewById(R.id.headerStatus);
-        tabHome = findViewById(R.id.tabHome);
-        tabArticles = findViewById(R.id.tabArticles);
-        tabMedia = findViewById(R.id.tabMedia);
-        tabSettings = findViewById(R.id.tabSettings);
-        contentContainer = findViewById(R.id.contentContainer);
+        webView = findViewById(R.id.webView);
+        remoteBanner = findViewById(R.id.remoteBanner);
+        remoteBannerText = findViewById(R.id.remoteBannerText);
+        remoteBannerClose = findViewById(R.id.remoteBannerClose);
+        overlayPanel = findViewById(R.id.overlayPanel);
+        overlayTitle = findViewById(R.id.overlayTitle);
+        overlayMessage = findViewById(R.id.overlayMessage);
+        overlayRetryBtn = findViewById(R.id.overlayRetryBtn);
 
-        tabHome.setOnClickListener(v -> switchTab("home"));
-        tabArticles.setOnClickListener(v -> switchTab("articles"));
-        tabMedia.setOnClickListener(v -> switchTab("media"));
-        tabSettings.setOnClickListener(v -> switchTab("settings"));
+        assetLoader = new WebViewAssetLoader.Builder()
+                .addPathHandler("/assets/", new WebViewAssetLoader.AssetsPathHandler(this))
+                .build();
 
-        switchTab("home");
+        remoteBannerClose.setOnClickListener(v -> remoteBanner.setVisibility(View.GONE));
+        overlayRetryBtn.setOnClickListener(v -> {
+            overlayPanel.setVisibility(View.GONE);
+            webView.loadUrl(LOCAL_START_URL);
+            fetchRemoteConfig();
+        });
+
+        webView.setOverScrollMode(View.OVER_SCROLL_NEVER);
+        webView.setVerticalScrollBarEnabled(false);
+        webView.setHorizontalScrollBarEnabled(false);
+        webView.setBackgroundColor(Color.parseColor("#0B1F3A"));
+
+        WebSettings s = webView.getSettings();
+        s.setJavaScriptEnabled(true);
+        s.setDomStorageEnabled(true);
+        s.setDatabaseEnabled(true);
+        s.setLoadWithOverviewMode(true);
+        s.setUseWideViewPort(true);
+        s.setMediaPlaybackRequiresUserGesture(false);
+        s.setSupportMultipleWindows(false);
+        s.setAllowFileAccess(true);
+        s.setCacheMode(WebSettings.LOAD_DEFAULT);
+
+        webView.addJavascriptInterface(new ArticleJsBridge(), "ArticleApp");
+
+        CookieManager cm = CookieManager.getInstance();
+        cm.setAcceptCookie(true);
+        cm.setAcceptThirdPartyCookies(webView, true);
+
+        webView.setWebViewClient(new WebViewClient() {
+            @Override
+            public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
+                Uri uri = request.getUrl();
+                if (ASSET_HOST.equals(uri.getHost())) {
+                    WebResourceResponse res = assetLoader.shouldInterceptRequest(uri);
+                    if (res != null) return res;
+                    // SPA client-side route fallback to local index.html
+                    String path = uri.getPath() == null ? "" : uri.getPath();
+                    if (!path.contains(".")) {
+                        return assetLoader.shouldInterceptRequest(Uri.parse(LOCAL_START_URL));
+                    }
+                }
+                return super.shouldInterceptRequest(view, request);
+            }
+
+            @Override
+            public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                Uri uri = request.getUrl();
+                String scheme = uri.getScheme() == null ? "" : uri.getScheme();
+                String host = uri.getHost() == null ? "" : uri.getHost().toLowerCase();
+
+                if (!scheme.equals("http") && !scheme.equals("https")) {
+                    openExternal(uri);
+                    return true;
+                }
+                if (host.equals("t.me") || host.endsWith(".t.me") || host.equals("telegram.me")) {
+                    openExternal(uri);
+                    return true;
+                }
+                if (ASSET_HOST.equals(host)) {
+                    return false;
+                }
+                return false;
+            }
+
+            @Override
+            public void onLoadResource(WebView view, String url) {
+                super.onLoadResource(view, url);
+                if (url != null && !url.startsWith("https://" + ASSET_HOST)) {
+                    DataTracker.recordResource(MainActivity.this, url);
+                }
+            }
+
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                CookieManager.getInstance().flush();
+                DataTracker.syncTraffic(MainActivity.this);
+            }
+        });
+
+        webView.setWebChromeClient(new WebChromeClient() {
+            @Override
+            public boolean onShowFileChooser(WebView view, ValueCallback<Uri[]> callback, FileChooserParams params) {
+                if (filePathCallback != null) filePathCallback.onReceiveValue(null);
+                filePathCallback = callback;
+                try {
+                    fileChooserLauncher.launch(params.createIntent());
+                } catch (Exception e) {
+                    filePathCallback = null;
+                    return false;
+                }
+                return true;
+            }
+        });
+
+        if (savedInstanceState != null) {
+            webView.restoreState(savedInstanceState);
+        } else {
+            webView.loadUrl(LOCAL_START_URL);
+        }
+
+        fetchRemoteConfig();
         maybePromptBiometric();
-        checkUpdates(false);
     }
 
     @Override
     protected void onResume() {
         super.onResume();
         DataTracker.syncTraffic(this);
-        updateStatusBadge();
     }
 
     @Override
@@ -72,17 +221,7 @@ public class MainActivity extends AppCompatActivity {
         super.onPause();
     }
 
-    private void updateStatusBadge() {
-        if (isOnline()) {
-            headerStatus.setText("Online");
-            headerStatus.setTextColor(Color.parseColor("#34D399"));
-        } else {
-            headerStatus.setText("Offline Mode");
-            headerStatus.setTextColor(Color.parseColor("#FBBF24"));
-        }
-    }
-
-    private boolean isOnline() {
+    private boolean isNetworkAvailable() {
         ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
         if (cm == null) return false;
         NetworkCapabilities caps = cm.getNetworkCapabilities(cm.getActiveNetwork());
@@ -93,457 +232,95 @@ public class MainActivity extends AppCompatActivity {
         );
     }
 
-    private void switchTab(String tab) {
-        currentTab = tab;
-        updateStatusBadge();
-        int active = Color.parseColor("#60A5FA");
-        int idle = Color.parseColor("#94A3B8");
+    private void showOverlay(String title, String message, boolean showRetry) {
+        overlayTitle.setText(title);
+        overlayMessage.setText(message);
+        overlayRetryBtn.setVisibility(showRetry ? View.VISIBLE : View.GONE);
+        overlayPanel.setVisibility(View.VISIBLE);
+    }
 
-        tabHome.setTextColor("home".equals(tab) ? active : idle);
-        tabHome.setTypeface(null, "home".equals(tab) ? Typeface.BOLD : Typeface.NORMAL);
-        tabArticles.setTextColor("articles".equals(tab) ? active : idle);
-        tabArticles.setTypeface(null, "articles".equals(tab) ? Typeface.BOLD : Typeface.NORMAL);
-        tabMedia.setTextColor("media".equals(tab) ? active : idle);
-        tabMedia.setTypeface(null, "media".equals(tab) ? Typeface.BOLD : Typeface.NORMAL);
-        tabSettings.setTextColor("settings".equals(tab) ? active : idle);
-        tabSettings.setTypeface(null, "settings".equals(tab) ? Typeface.BOLD : Typeface.NORMAL);
+    private void fetchRemoteConfig() {
+        if (!isNetworkAvailable()) return;
+        Executors.newSingleThreadExecutor().execute(() -> {
+            HttpURLConnection conn = null;
+            try {
+                URL url = new URL(REMOTE_CONFIG_URL + "?t=" + System.currentTimeMillis());
+                conn = (HttpURLConnection) url.openConnection();
+                conn.setConnectTimeout(6000);
+                conn.setReadTimeout(6000);
+                conn.setRequestMethod("GET");
+                if (conn.getResponseCode() != 200) return;
 
-        contentContainer.removeAllViews();
-        if ("home".equals(tab)) {
-            headerTitle.setText("Article");
-            renderHome();
-        } else if ("articles".equals(tab)) {
-            headerTitle.setText("Articles");
-            renderArticles();
-        } else if ("media".equals(tab)) {
-            headerTitle.setText("Media");
-            renderMedia();
+                BufferedReader br = new BufferedReader(new InputStreamReader(conn.getInputStream()));
+                StringBuilder sb = new StringBuilder();
+                String line;
+                while ((line = br.readLine()) != null) sb.append(line);
+                br.close();
+
+                String raw = sb.toString().trim();
+                if (!raw.startsWith("{")) return;
+                JSONObject cfg = new JSONObject(raw);
+                mainHandler.post(() -> applyRemoteConfig(cfg));
+            } catch (Exception ignored) {
+            } finally {
+                if (conn != null) conn.disconnect();
+            }
+        });
+    }
+
+    private void applyRemoteConfig(JSONObject cfg) {
+        if (isFinishing() || isDestroyed()) return;
+
+        JSONObject maint = cfg.optJSONObject("maintenance");
+        if (maint != null && maint.optBoolean("enabled", false)) {
+            String msg = maint.optString("message", "Article is temporarily under maintenance. Please check back soon.");
+            showOverlay("Maintenance", msg, true);
+        }
+
+        JSONObject banner = cfg.optJSONObject("banner");
+        if (banner != null && banner.optBoolean("enabled", false)) {
+            String text = banner.optString("text", "");
+            String link = banner.optString("url", "");
+            String bg = banner.optString("bg_color", "#2563EB");
+            if (!text.isEmpty()) {
+                remoteBannerText.setText(text);
+                try { remoteBanner.setBackgroundColor(Color.parseColor(bg)); } catch (Exception ignored) {}
+                remoteBanner.setVisibility(View.VISIBLE);
+                if (!link.isEmpty()) {
+                    remoteBannerText.setOnClickListener(v -> openExternal(Uri.parse(link)));
+                } else {
+                    remoteBannerText.setOnClickListener(null);
+                }
+            }
         } else {
-            headerTitle.setText("Settings");
-            renderSettings();
+            remoteBanner.setVisibility(View.GONE);
+        }
+
+        JSONObject upd = cfg.optJSONObject("update");
+        if (upd != null) {
+            int latestCode = upd.optInt("latest_version_code", BuildConfig.VERSION_CODE);
+            String latestName = upd.optString("latest_version_name", "New Version");
+            String notes = upd.optString("notes", "A new version of Article is ready.");
+            String apkUrl = upd.optString("apk_url", "https://uzarticle.online");
+            boolean force = upd.optBoolean("force", false);
+
+            if (latestCode > BuildConfig.VERSION_CODE && !apkUrl.isEmpty()) {
+                AlertDialog.Builder b = new AlertDialog.Builder(this)
+                        .setTitle("Update available (" + nameOrDefault(latestName) + ")")
+                        .setMessage(notes)
+                        .setPositiveButton("Update", (d, w) -> openExternal(Uri.parse(apkUrl)));
+                if (!force) {
+                    b.setNegativeButton("Later", null);
+                } else {
+                    b.setCancelable(false);
+                }
+                b.show();
+            }
         }
     }
 
-    private void renderHome() {
-        addSectionHeader("Overview", "Native app powered by api.uzarticle.online");
-
-        LinearLayout kpiRow = new LinearLayout(this);
-        kpiRow.setOrientation(LinearLayout.HORIZONTAL);
-        kpiRow.addView(buildKpiCard("DATA USED", DataTracker.formatBytes(DataTracker.getTotalRx(this) + DataTracker.getTotalTx(this)), "#60A5FA"), lpWeight(1, 0, 6));
-        kpiRow.addView(buildKpiCard("OFFLINE FILES", String.valueOf(DownloadStore.list(this).length()), "#34D399"), lpWeight(1, 6, 0));
-        contentContainer.addView(kpiRow, lpMarginTop(10));
-
-        addSectionHeader("Latest Articles", "Tap to read offline or select text");
-        LinearLayout artBox = new LinearLayout(this);
-        artBox.setOrientation(LinearLayout.VERTICAL);
-        contentContainer.addView(artBox);
-
-        addSectionHeader("Latest Media", "Audio & video lessons");
-        LinearLayout medBox = new LinearLayout(this);
-        medBox.setOrientation(LinearLayout.VERTICAL);
-        contentContainer.addView(medBox);
-
-        ApiClient.getJson(this, "/v1/articles", new ApiClient.Callback() {
-            @Override
-            public void onSuccess(String rawJson, boolean fromCache) {
-                if (!"home".equals(currentTab)) return;
-                artBox.removeAllViews();
-                JSONArray arr = ApiClient.extractArray(rawJson, "articles");
-                int max = Math.min(arr.length(), 4);
-                if (max == 0) {
-                    artBox.addView(buildInfoCard("No articles synced yet."));
-                    return;
-                }
-                for (int i = 0; i < max; i++) {
-                    JSONObject obj = arr.optJSONObject(i);
-                    if (obj != null) artBox.addView(buildArticleCard(obj), lpMarginTop(8));
-                }
-            }
-
-            @Override
-            public void onError(String message) {
-                if (!"home".equals(currentTab)) return;
-                artBox.removeAllViews();
-                artBox.addView(buildInfoCard("Unable to load articles (" + message + ")."));
-            }
-        });
-
-        ApiClient.getJson(this, "/v1/media", new ApiClient.Callback() {
-            @Override
-            public void onSuccess(String rawJson, boolean fromCache) {
-                if (!"home".equals(currentTab)) return;
-                medBox.removeAllViews();
-                JSONArray arr = ApiClient.extractArray(rawJson, "media");
-                int max = Math.min(arr.length(), 4);
-                if (max == 0) {
-                    medBox.addView(buildInfoCard("No media lessons synced yet."));
-                    return;
-                }
-                for (int i = 0; i < max; i++) {
-                    JSONObject obj = arr.optJSONObject(i);
-                    if (obj != null) medBox.addView(buildMediaCard(obj), lpMarginTop(8));
-                }
-            }
-
-            @Override
-            public void onError(String message) {
-                if (!"home".equals(currentTab)) return;
-                medBox.removeAllViews();
-                medBox.addView(buildInfoCard("Unable to load media (" + message + ")."));
-            }
-        });
-    }
-
-    private void renderArticles() {
-        final TextView status = buildMutedText("Loading articles from api.uzarticle.online...");
-        contentContainer.addView(status);
-
-        ApiClient.getJson(this, "/v1/articles", new ApiClient.Callback() {
-            @Override
-            public void onSuccess(String rawJson, boolean fromCache) {
-                if (!"articles".equals(currentTab)) return;
-                contentContainer.removeAllViews();
-                JSONArray arr = ApiClient.extractArray(rawJson, "articles");
-                if (arr.length() == 0) {
-                    contentContainer.addView(buildInfoCard("No published articles found."));
-                    return;
-                }
-                for (int i = 0; i < arr.length(); i++) {
-                    JSONObject obj = arr.optJSONObject(i);
-                    if (obj != null) contentContainer.addView(buildArticleCard(obj), lpMarginTop(i == 0 ? 0 : 10));
-                }
-            }
-
-            @Override
-            public void onError(String message) {
-                if (!"articles".equals(currentTab)) return;
-                status.setText("Offline and no cached articles yet (" + message + ").");
-            }
-        });
-    }
-
-    private void renderMedia() {
-        final TextView status = buildMutedText("Loading media lessons from api.uzarticle.online...");
-        contentContainer.addView(status);
-
-        ApiClient.getJson(this, "/v1/media", new ApiClient.Callback() {
-            @Override
-            public void onSuccess(String rawJson, boolean fromCache) {
-                if (!"media".equals(currentTab)) return;
-                contentContainer.removeAllViews();
-                JSONArray arr = ApiClient.extractArray(rawJson, "media");
-                if (arr.length() == 0) {
-                    contentContainer.addView(buildInfoCard("No media lessons found."));
-                    return;
-                }
-                for (int i = 0; i < arr.length(); i++) {
-                    JSONObject obj = arr.optJSONObject(i);
-                    if (obj != null) contentContainer.addView(buildMediaCard(obj), lpMarginTop(i == 0 ? 0 : 10));
-                }
-            }
-
-            @Override
-            public void onError(String message) {
-                if (!"media".equals(currentTab)) return;
-                status.setText("Offline and no cached media yet (" + message + ").");
-            }
-        });
-    }
-
-    private void renderSettings() {
-        addSectionHeader("App & Storage", "Native controls (zero web deploy)");
-        contentContainer.addView(buildSettingsRow(
-                "Data & Storage",
-                "7-day traffic chart, cache, offline downloads & logs",
-                ">",
-                () -> startActivity(new Intent(this, DataStorageActivity.class))
-        ), lpMarginTop(8));
-
-        boolean bioAvail = isBiometricAvailableInternal();
-        boolean bioOn = isBiometricEnabledInternal();
-        contentContainer.addView(buildSettingsRow(
-                "Biometric App Lock",
-                bioAvail ? "Require fingerprint or PIN when opening Article" : "Not available on this device",
-                bioAvail ? (bioOn ? "ON" : "OFF") : "-",
-                () -> {
-                    if (!bioAvail) {
-                        Toast.makeText(this, "No screen lock or biometric enrolled", Toast.LENGTH_SHORT).show();
-                        return;
-                    }
-                    boolean next = !isBiometricEnabledInternal();
-                    getSharedPreferences(SEC_PREFS, Context.MODE_PRIVATE).edit().putBoolean(KEY_BIO, next).apply();
-                    if (next) unlockedThisSession = true;
-                    Toast.makeText(this, next ? "Biometric lock enabled" : "Biometric lock disabled", Toast.LENGTH_SHORT).show();
-                    switchTab("settings");
-                }
-        ), lpMarginTop(8));
-
-        contentContainer.addView(buildSettingsRow(
-                "Clear App Cache",
-                "Clear cached JSON data and temporary files",
-                "Clear",
-                () -> {
-                    ApiClient.clearApiCache(this);
-                    long freed = DataTracker.clearCache(this);
-                    Toast.makeText(this, "Cleared cache (" + DataTracker.formatBytes(freed) + ")", Toast.LENGTH_SHORT).show();
-                }
-        ), lpMarginTop(8));
-
-        contentContainer.addView(buildSettingsRow(
-                "Check for Updates",
-                "Current version: v" + BuildConfig.VERSION_NAME,
-                "Check",
-                () -> checkUpdates(true)
-        ), lpMarginTop(8));
-
-        addSectionHeader("Official", "Article Platform");
-        contentContainer.addView(buildSettingsRow(
-                "Official Telegram",
-                "t.me/UzArticleOnline",
-                ">",
-                () -> openExternal("https://t.me/UzArticleOnline")
-        ), lpMarginTop(8));
-
-        contentContainer.addView(buildSettingsRow(
-                "Support Email",
-                "help@uzarticle.online",
-                ">",
-                () -> openExternal("mailto:help@uzarticle.online")
-        ), lpMarginTop(8));
-    }
-
-    private View buildArticleCard(JSONObject obj) {
-        final String title = obj.optString("title", "Untitled Article");
-        final String slug = obj.optString("slug", obj.optString("id", ""));
-        final String level = obj.optString("level", "IELTS");
-        final String excerpt = ApiClient.stripHtml(firstNonEmpty(obj.optString("excerpt", ""), obj.optString("summary", ""), obj.optString("content", "")));
-        final String body = firstNonEmpty(obj.optString("content", ""), obj.optString("body", ""), obj.optString("summary", ""));
-        final String createdAt = obj.optString("created_at", "");
-
-        LinearLayout card = makeCard();
-        TextView badge = new TextView(this);
-        badge.setText(level.toUpperCase());
-        badge.setTextColor(Color.parseColor("#34D399"));
-        badge.setTextSize(11f);
-        badge.setTypeface(null, Typeface.BOLD);
-        card.addView(badge);
-
-        TextView tvTitle = new TextView(this);
-        tvTitle.setText(title);
-        tvTitle.setTextColor(Color.WHITE);
-        tvTitle.setTextSize(15.5f);
-        tvTitle.setTypeface(null, Typeface.BOLD);
-        card.addView(tvTitle, lpMarginTop(4));
-
-        if (!excerpt.isEmpty()) {
-            TextView tvSub = new TextView(this);
-            tvSub.setText(excerpt.length() > 110 ? excerpt.substring(0, 107) + "..." : excerpt);
-            tvSub.setTextColor(Color.parseColor("#CBD5E1"));
-            tvSub.setTextSize(13f);
-            card.addView(tvSub, lpMarginTop(4));
-        }
-
-        card.setOnClickListener(v -> {
-            Intent i = new Intent(this, ArticleReaderActivity.class);
-            i.putExtra("title", title);
-            i.putExtra("slug", slug);
-            i.putExtra("level", level);
-            i.putExtra("body", body);
-            i.putExtra("created_at", createdAt);
-            startActivity(i);
-        });
-        return card;
-    }
-
-    private View buildMediaCard(JSONObject obj) {
-        final String id = obj.optString("id", "");
-        final String title = obj.optString("title", "Media Lesson");
-        final String desc = obj.optString("description", "");
-        final String mediaUrl = obj.optString("media_url", "");
-        final String mediaType = obj.optString("media_type", "media");
-        final String level = obj.optString("level", "");
-        final String author = obj.optString("author_name", "Article");
-
-        LinearLayout card = makeCard();
-        TextView badge = new TextView(this);
-        badge.setText(mediaType.toUpperCase() + (level.isEmpty() ? "" : "  •  " + level));
-        badge.setTextColor(Color.parseColor("#60A5FA"));
-        badge.setTextSize(11f);
-        badge.setTypeface(null, Typeface.BOLD);
-        card.addView(badge);
-
-        TextView tvTitle = new TextView(this);
-        tvTitle.setText(title);
-        tvTitle.setTextColor(Color.WHITE);
-        tvTitle.setTextSize(15.5f);
-        tvTitle.setTypeface(null, Typeface.BOLD);
-        card.addView(tvTitle, lpMarginTop(4));
-
-        TextView tvMeta = new TextView(this);
-        tvMeta.setText(author + "  •  Tap to play or download offline");
-        tvMeta.setTextColor(Color.parseColor("#94A3B8"));
-        tvMeta.setTextSize(12f);
-        card.addView(tvMeta, lpMarginTop(4));
-
-        card.setOnClickListener(v -> {
-            Intent i = new Intent(this, MediaPlayerActivity.class);
-            i.putExtra("id", id);
-            i.putExtra("title", title);
-            i.putExtra("description", desc);
-            i.putExtra("media_url", mediaUrl);
-            i.putExtra("media_type", mediaType);
-            i.putExtra("level", level);
-            i.putExtra("author_name", author);
-            startActivity(i);
-        });
-        return card;
-    }
-
-    private View buildSettingsRow(String title, String subtitle, String rightText, Runnable action) {
-        LinearLayout row = makeCard();
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setGravity(Gravity.CENTER_VERTICAL);
-
-        LinearLayout left = new LinearLayout(this);
-        left.setOrientation(LinearLayout.VERTICAL);
-
-        TextView tvTitle = new TextView(this);
-        tvTitle.setText(title);
-        tvTitle.setTextColor(Color.WHITE);
-        tvTitle.setTextSize(15f);
-        tvTitle.setTypeface(null, Typeface.BOLD);
-        left.addView(tvTitle);
-
-        TextView tvSub = new TextView(this);
-        tvSub.setText(subtitle);
-        tvSub.setTextColor(Color.parseColor("#94A3B8"));
-        tvSub.setTextSize(12f);
-        left.addView(tvSub, lpMarginTop(2));
-
-        row.addView(left, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-
-        TextView right = new TextView(this);
-        right.setText(rightText);
-        right.setTextColor(Color.parseColor("#60A5FA"));
-        right.setTextSize(13f);
-        right.setTypeface(null, Typeface.BOLD);
-        row.addView(right);
-
-        row.setOnClickListener(v -> action.run());
-        return row;
-    }
-
-    private View buildKpiCard(String label, String value, String colorHex) {
-        LinearLayout card = makeCard();
-        TextView tvL = new TextView(this);
-        tvL.setText(label);
-        tvL.setTextColor(Color.parseColor("#94A3B8"));
-        tvL.setTextSize(11f);
-        tvL.setTypeface(null, Typeface.BOLD);
-        card.addView(tvL);
-
-        TextView tvV = new TextView(this);
-        tvV.setText(value);
-        tvV.setTextColor(Color.parseColor(colorHex));
-        tvV.setTextSize(18f);
-        tvV.setTypeface(null, Typeface.BOLD);
-        card.addView(tvV, lpMarginTop(4));
-        return card;
-    }
-
-    private View buildInfoCard(String msg) {
-        LinearLayout card = makeCard();
-        TextView tv = buildMutedText(msg);
-        card.addView(tv);
-        return card;
-    }
-
-    private LinearLayout makeCard() {
-        float d = getResources().getDisplayMetrics().density;
-        LinearLayout card = new LinearLayout(this);
-        card.setOrientation(LinearLayout.VERTICAL);
-        card.setBackgroundResource(R.drawable.card_bg);
-        int pad = (int) (14 * d);
-        card.setPadding(pad, pad, pad, pad);
-        return card;
-    }
-
-    private void addSectionHeader(String title, String subtitle) {
-        float d = getResources().getDisplayMetrics().density;
-        TextView tv = new TextView(this);
-        tv.setText(title);
-        tv.setTextColor(Color.WHITE);
-        tv.setTextSize(16f);
-        tv.setTypeface(null, Typeface.BOLD);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        lp.topMargin = (int) (16 * d);
-        contentContainer.addView(tv, lp);
-
-        if (subtitle != null && !subtitle.isEmpty()) {
-            contentContainer.addView(buildMutedText(subtitle));
-        }
-    }
-
-    private TextView buildMutedText(String text) {
-        TextView tv = new TextView(this);
-        tv.setText(text);
-        tv.setTextColor(Color.parseColor("#94A3B8"));
-        tv.setTextSize(12.5f);
-        return tv;
-    }
-
-    private LinearLayout.LayoutParams lpMarginTop(int dp) {
-        float d = getResources().getDisplayMetrics().density;
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        lp.topMargin = (int) (dp * d);
-        return lp;
-    }
-
-    private LinearLayout.LayoutParams lpWeight(float w, int leftDp, int rightDp) {
-        float d = getResources().getDisplayMetrics().density;
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                0, LinearLayout.LayoutParams.WRAP_CONTENT, w);
-        lp.leftMargin = (int) (leftDp * d);
-        lp.rightMargin = (int) (rightDp * d);
-        return lp;
-    }
-
-    private void checkUpdates(boolean manual) {
-        ApiClient.getJson(this, "/v1/app-config", new ApiClient.Callback() {
-            @Override
-            public void onSuccess(String rawJson, boolean fromCache) {
-                if (fromCache) return;
-                try {
-                    JSONObject cfg = new JSONObject(rawJson);
-                    JSONObject upd = cfg.optJSONObject("update");
-                    if (upd == null) return;
-                    int latest = upd.optInt("latest_version_code", BuildConfig.VERSION_CODE);
-                    String name = upd.optString("latest_version_name", "New Version");
-                    String notes = upd.optString("notes", "A new version of Article is ready.");
-                    String url = upd.optString("apk_url", "https://uzarticle.online");
-                    if (latest > BuildConfig.VERSION_CODE) {
-                        new AlertDialog.Builder(MainActivity.this)
-                                .setTitle("Update available (" + name + ")")
-                                .setMessage(notes)
-                                .setPositiveButton("Download", (d, w) -> openExternal(url))
-                                .setNegativeButton("Later", null)
-                                .show();
-                    } else if (manual) {
-                        Toast.makeText(MainActivity.this, "You are on the latest version (v" + BuildConfig.VERSION_NAME + ")", Toast.LENGTH_SHORT).show();
-                    }
-                } catch (Exception ignored) {
-                }
-            }
-
-            @Override
-            public void onError(String message) {
-                if (manual) {
-                    Toast.makeText(MainActivity.this, "Update check failed: " + message, Toast.LENGTH_SHORT).show();
-                }
-            }
-        });
+    private String nameOrDefault(String v) {
+        return (v == null || v.isEmpty()) ? "New" : v;
     }
 
     private boolean isBiometricAvailableInternal() {
@@ -563,7 +340,7 @@ public class MainActivity extends AppCompatActivity {
         if (unlockedThisSession || !isBiometricEnabledInternal() || !isBiometricAvailableInternal()) {
             return;
         }
-        contentContainer.setVisibility(View.INVISIBLE);
+        webView.setVisibility(View.INVISIBLE);
         BiometricPrompt prompt = new BiometricPrompt(
                 this,
                 ContextCompat.getMainExecutor(this),
@@ -571,7 +348,7 @@ public class MainActivity extends AppCompatActivity {
                     @Override
                     public void onAuthenticationSucceeded(@NonNull BiometricPrompt.AuthenticationResult result) {
                         unlockedThisSession = true;
-                        contentContainer.setVisibility(View.VISIBLE);
+                        webView.setVisibility(View.VISIBLE);
                     }
 
                     @Override
@@ -591,17 +368,116 @@ public class MainActivity extends AppCompatActivity {
         prompt.authenticate(info);
     }
 
-    private void openExternal(String url) {
+    public class ArticleJsBridge {
+        @JavascriptInterface
+        public String getApiBase() {
+            return "https://api.uzarticle.online";
+        }
+
+        @JavascriptInterface
+        public String getVersion() {
+            return BuildConfig.VERSION_NAME;
+        }
+
+        @JavascriptInterface
+        public int getVersionCode() {
+            return BuildConfig.VERSION_CODE;
+        }
+
+        @JavascriptInterface
+        public void openDataStorage() {
+            mainHandler.post(() -> startActivity(new Intent(MainActivity.this, DataStorageActivity.class)));
+        }
+
+        @JavascriptInterface
+        public void clearCache() {
+            mainHandler.post(() -> {
+                webView.clearCache(true);
+                DataTracker.clearCache(MainActivity.this);
+            });
+        }
+
+        @JavascriptInterface
+        public void downloadMedia(String id, String title, String url, String type) {
+            DownloadStore.download(MainActivity.this, id, title, url, type);
+        }
+
+        @JavascriptInterface
+        public String getDownloadsJson() {
+            return DownloadStore.list(MainActivity.this).toString();
+        }
+
+        @JavascriptInterface
+        public boolean deleteDownload(String id) {
+            return DownloadStore.delete(MainActivity.this, id);
+        }
+
+        @JavascriptInterface
+        public void updateWidget(int streak, int coins, String word, String meaning) {
+            mainHandler.post(() -> ArticleWidgetProvider.saveAndRefresh(MainActivity.this, streak, coins, word, meaning));
+        }
+
+        @JavascriptInterface
+        public boolean isBiometricAvailable() {
+            return isBiometricAvailableInternal();
+        }
+
+        @JavascriptInterface
+        public boolean isBiometricEnabled() {
+            return isBiometricEnabledInternal();
+        }
+
+        @JavascriptInterface
+        public void setBiometricEnabled(boolean enabled) {
+            getSharedPreferences(SEC_PREFS, Context.MODE_PRIVATE).edit()
+                    .putBoolean(KEY_BIO, enabled)
+                    .apply();
+            if (enabled) unlockedThisSession = true;
+        }
+
+        @JavascriptInterface
+        public void checkUpdate() {
+            mainHandler.post(MainActivity.this::fetchRemoteConfig);
+        }
+
+        @JavascriptInterface
+        public void openExternal(String url) {
+            if (url != null && !url.isEmpty()) {
+                mainHandler.post(() -> MainActivity.this.openExternal(Uri.parse(url)));
+            }
+        }
+
+        @JavascriptInterface
+        public void share(String title, String text) {
+            mainHandler.post(() -> {
+                Intent i = new Intent(Intent.ACTION_SEND);
+                i.setType("text/plain");
+                i.putExtra(Intent.EXTRA_SUBJECT, title == null ? "Article" : title);
+                i.putExtra(Intent.EXTRA_TEXT, text == null ? "https://uzarticle.online" : text);
+                startActivity(Intent.createChooser(i, "Share"));
+            });
+        }
+    }
+
+    private void openExternal(Uri uri) {
         try {
-            startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
+            startActivity(new Intent(Intent.ACTION_VIEW, uri));
         } catch (Exception ignored) {
         }
     }
 
-    private String firstNonEmpty(String... vals) {
-        for (String v : vals) {
-            if (v != null && !v.trim().isEmpty()) return v;
+    @Override
+    protected void onSaveInstanceState(Bundle outState) {
+        super.onSaveInstanceState(outState);
+        webView.saveState(outState);
+    }
+
+    @Override
+    public void onBackPressed() {
+        if (webView.canGoBack()) {
+            webView.goBack();
+        } else {
+            super.onBackPressed();
         }
-        return "";
     }
 }

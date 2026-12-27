@@ -5,100 +5,88 @@
     android:orientation="vertical"
     android:background="@color/brand_navy">
 
-    <!-- Top App Bar -->
+    <!-- Optional Remote Announcement Banner (controlled by app-config.json) -->
     <LinearLayout
+        android:id="@+id/remoteBanner"
         android:layout_width="match_parent"
-        android:layout_height="56dp"
+        android:layout_height="wrap_content"
         android:orientation="horizontal"
         android:gravity="center_vertical"
-        android:paddingStart="16dp"
-        android:paddingEnd="16dp"
-        android:background="#0F2544">
+        android:paddingStart="12dp"
+        android:paddingEnd="8dp"
+        android:paddingTop="8dp"
+        android:paddingBottom="8dp"
+        android:background="#2563EB"
+        android:visibility="gone">
 
         <TextView
-            android:id="@+id/headerTitle"
+            android:id="@+id/remoteBannerText"
             android:layout_width="0dp"
             android:layout_height="wrap_content"
             android:layout_weight="1"
-            android:text="Article"
             android:textColor="#FFFFFF"
-            android:textSize="20sp"
-            android:textStyle="bold" />
+            android:textSize="13sp" />
 
         <TextView
-            android:id="@+id/headerStatus"
+            android:id="@+id/remoteBannerClose"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:text="Online"
-            android:textColor="#34D399"
-            android:textSize="11sp"
-            android:textStyle="bold" />
+            android:paddingStart="10dp"
+            android:paddingEnd="6dp"
+            android:text="X"
+            android:textColor="#FFFFFF"
+            android:textStyle="bold"
+            android:textSize="14sp" />
     </LinearLayout>
 
-    <!-- Scrollable Native Content Container -->
-    <ScrollView
-        android:id="@+id/contentScroll"
+    <FrameLayout
         android:layout_width="match_parent"
         android:layout_height="0dp"
-        android:layout_weight="1"
-        android:overScrollMode="never"
-        android:scrollbars="none">
+        android:layout_weight="1">
 
-        <LinearLayout
-            android:id="@+id/contentContainer"
+        <WebView
+            android:id="@+id/webView"
             android:layout_width="match_parent"
-            android:layout_height="wrap_content"
+            android:layout_height="match_parent"
+            android:overScrollMode="never"
+            android:scrollbars="none" />
+
+        <!-- Clean Offline / Maintenance Overlay -->
+        <LinearLayout
+            android:id="@+id/overlayPanel"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
             android:orientation="vertical"
-            android:padding="16dp" />
-    </ScrollView>
-
-    <!-- Native Bottom Navigation Bar -->
-    <LinearLayout
-        android:layout_width="match_parent"
-        android:layout_height="60dp"
-        android:orientation="horizontal"
-        android:background="#0F2544"
-        android:gravity="center_vertical">
-
-        <TextView
-            android:id="@+id/tabHome"
-            android:layout_width="0dp"
-            android:layout_height="match_parent"
-            android:layout_weight="1"
             android:gravity="center"
-            android:text="Home"
-            android:textColor="#60A5FA"
-            android:textSize="13sp"
-            android:textStyle="bold" />
+            android:padding="28dp"
+            android:background="@color/brand_navy"
+            android:visibility="gone">
 
-        <TextView
-            android:id="@+id/tabArticles"
-            android:layout_width="0dp"
-            android:layout_height="match_parent"
-            android:layout_weight="1"
-            android:gravity="center"
-            android:text="Articles"
-            android:textColor="#94A3B8"
-            android:textSize="13sp" />
+            <TextView
+                android:id="@+id/overlayTitle"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="No internet connection"
+                android:textColor="#FFFFFF"
+                android:textSize="20sp"
+                android:textStyle="bold" />
 
-        <TextView
-            android:id="@+id/tabMedia"
-            android:layout_width="0dp"
-            android:layout_height="match_parent"
-            android:layout_weight="1"
-            android:gravity="center"
-            android:text="Media"
-            android:textColor="#94A3B8"
-            android:textSize="13sp" />
+            <TextView
+                android:id="@+id/overlayMessage"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="10dp"
+                android:gravity="center"
+                android:text="Please check your connection and try again."
+                android:textColor="#CBD5E1"
+                android:textSize="14sp" />
 
-        <TextView
-            android:id="@+id/tabSettings"
-            android:layout_width="0dp"
-            android:layout_height="match_parent"
-            android:layout_weight="1"
-            android:gravity="center"
-            android:text="Settings"
-            android:textColor="#94A3B8"
-            android:textSize="13sp" />
-    </LinearLayout>
+            <Button
+                android:id="@+id/overlayRetryBtn"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="20dp"
+                android:text="Retry" />
+        </LinearLayout>
+    </FrameLayout>
 </LinearLayout>
