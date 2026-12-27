@@ -1,0 +1,348 @@
+package online.uzarticle.app;
+
+import android.annotation.SuppressLint;
+import android.app.AlertDialog;
+import android.content.Intent;
+import android.graphics.Color;
+import android.net.Uri;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.view.View;
+import android.webkit.CookieManager;
+import android.webkit.JavascriptInterface;
+import android.webkit.ValueCallback;
+import android.webkit.WebChromeClient;
+import android.webkit.WebResourceError;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebSettings;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
+import android.widget.Button;
+import android.widget.LinearLayout;
+import android.widget.ProgressBar;
+import android.widget.TextView;
+
+import androidx.activity.result.ActivityResultLauncher;
+import androidx.activity.result.contract.ActivityResultContracts;
+import androidx.appcompat.app.AppCompatActivity;
+import androidx.swiperefreshlayout.widget.SwipeRefreshLayout;
+
+import org.json.JSONObject;
+
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.util.concurrent.Executors;
+
+public class MainActivity extends AppCompatActivity {
+
+    private static final String DEFAULT_START_URL = "https://uzarticle.online";
+    // Change this URL if you host app-config.json on R2 / GitHub / Cloudflare Pages
+    private static final String REMOTE_CONFIG_URL = "https://api.uzarticle.online/v1/app-config";
+
+    private WebView webView;
+    private SwipeRefreshLayout swipeRefresh;
+    private ProgressBar progressBar;
+    private LinearLayout remoteBanner;
+    private TextView remoteBannerText;
+    private TextView remoteBannerClose;
+    private LinearLayout overlayPanel;
+    private TextView overlayTitle;
+    private TextView overlayMessage;
+    private Button overlayRetryBtn;
+
+    private ValueCallback<Uri[]> filePathCallback;
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private String activeStartUrl = DEFAULT_START_URL;
+    private boolean pageHasError = false;
+
+    private final ActivityResultLauncher<Intent> fileChooserLauncher =
+            registerForActivityResult(new ActivityResultContracts.StartActivityForResult(), result -> {
+                if (filePathCallback == null) return;
+                Uri[] results = null;
+                if (result.getResultCode() == RESULT_OK && result.getData() != null) {
+                    Intent data = result.getData();
+                    if (data.getClipData() != null) {
+                        int count = data.getClipData().getItemCount();
+                        results = new Uri[count];
+                        for (int i = 0; i < count; i++) {
+                            results[i] = data.getClipData().getItemAt(i).getUri();
+                        }
+                    } else if (data.getData() != null) {
+                        results = new Uri[]{ data.getData() };
+                    }
+                }
+                filePathCallback.onReceiveValue(results);
+                filePathCallback = null;
+            });
+
+    @SuppressLint("SetJavaScriptEnabled")
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        setContentView(R.layout.activity_main);
+
+        webView = findViewById(R.id.webView);
+        swipeRefresh = findViewById(R.id.swipeRefresh);
+        progressBar = findViewById(R.id.progressBar);
+        remoteBanner = findViewById(R.id.remoteBanner);
+        remoteBannerText = findViewById(R.id.remoteBannerText);
+        remoteBannerClose = findViewById(R.id.remoteBannerClose);
+        overlayPanel = findViewById(R.id.overlayPanel);
+        overlayTitle = findViewById(R.id.overlayTitle);
+        overlayMessage = findViewById(R.id.overlayMessage);
+        overlayRetryBtn = findViewById(R.id.overlayRetryBtn);
+
+        remoteBannerClose.setOnClickListener(v -> remoteBanner.setVisibility(View.GONE));
+        overlayRetryBtn.setOnClickListener(v -> {
+            pageHasError = false;
+            overlayPanel.setVisibility(View.GONE);
+            webView.loadUrl(activeStartUrl);
+            fetchRemoteConfig();
+        });
+
+        WebSettings s = webView.getSettings();
+        s.setJavaScriptEnabled(true);
+        s.setDomStorageEnabled(true);
+        s.setDatabaseEnabled(true);
+        s.setLoadWithOverviewMode(true);
+        s.setUseWideViewPort(true);
+        s.setMediaPlaybackRequiresUserGesture(false);
+        s.setSupportMultipleWindows(false);
+        s.setAllowFileAccess(true);
+        s.setCacheMode(WebSettings.LOAD_DEFAULT);
+
+        webView.addJavascriptInterface(new ArticleJsBridge(), "ArticleApp");
+
+        CookieManager cm = CookieManager.getInstance();
+        cm.setAcceptCookie(true);
+        cm.setAcceptThirdPartyCookies(webView, true);
+
+        swipeRefresh.setOnRefreshListener(() -> webView.reload());
+        swipeRefresh.setOnChildScrollUpCallback((parent, child) -> webView.getScrollY() > 0);
+
+        webView.setWebViewClient(new WebViewClient() {
+            @Override
+            public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                Uri uri = request.getUrl();
+                String scheme = uri.getScheme() == null ? "" : uri.getScheme();
+                String host = uri.getHost() == null ? "" : uri.getHost().toLowerCase();
+
+                if (!scheme.equals("http") && !scheme.equals("https")) {
+                    openExternal(uri);
+                    return true;
+                }
+                if (host.equals("t.me") || host.endsWith(".t.me") || host.equals("telegram.me")) {
+                    openExternal(uri);
+                    return true;
+                }
+                return false;
+            }
+
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                swipeRefresh.setRefreshing(false);
+                CookieManager.getInstance().flush();
+                if (!pageHasError && overlayPanel.getVisibility() == View.VISIBLE
+                        && !"Maintenance".equals(overlayTitle.getText().toString())) {
+                    overlayPanel.setVisibility(View.GONE);
+                }
+            }
+
+            @Override
+            public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
+                if (request.isForMainFrame()) {
+                    pageHasError = true;
+                    swipeRefresh.setRefreshing(false);
+                    showOverlay("No internet connection", "Please check your connection and tap Retry.", true);
+                }
+            }
+        });
+
+        webView.setWebChromeClient(new WebChromeClient() {
+            @Override
+            public void onProgressChanged(WebView view, int newProgress) {
+                if (newProgress < 100) {
+                    progressBar.setVisibility(View.VISIBLE);
+                    progressBar.setProgress(newProgress);
+                } else {
+                    progressBar.setVisibility(View.GONE);
+                }
+            }
+
+            @Override
+            public boolean onShowFileChooser(WebView view, ValueCallback<Uri[]> callback, FileChooserParams params) {
+                if (filePathCallback != null) filePathCallback.onReceiveValue(null);
+                filePathCallback = callback;
+                try {
+                    fileChooserLauncher.launch(params.createIntent());
+                } catch (Exception e) {
+                    filePathCallback = null;
+                    return false;
+                }
+                return true;
+            }
+        });
+
+        if (savedInstanceState != null) {
+            webView.restoreState(savedInstanceState);
+        } else {
+            webView.loadUrl(activeStartUrl);
+        }
+
+        fetchRemoteConfig();
+    }
+
+    private void showOverlay(String title, String message, boolean showRetry) {
+        overlayTitle.setText(title);
+        overlayMessage.setText(message);
+        overlayRetryBtn.setVisibility(showRetry ? View.VISIBLE : View.GONE);
+        overlayPanel.setVisibility(View.VISIBLE);
+    }
+
+    private void fetchRemoteConfig() {
+        Executors.newSingleThreadExecutor().execute(() -> {
+            HttpURLConnection conn = null;
+            try {
+                URL url = new URL(REMOTE_CONFIG_URL + "?t=" + System.currentTimeMillis());
+                conn = (HttpURLConnection) url.openConnection();
+                conn.setConnectTimeout(6000);
+                conn.setReadTimeout(6000);
+                conn.setRequestMethod("GET");
+                if (conn.getResponseCode() != 200) return;
+
+                BufferedReader br = new BufferedReader(new InputStreamReader(conn.getInputStream()));
+                StringBuilder sb = new StringBuilder();
+                String line;
+                while ((line = br.readLine()) != null) sb.append(line);
+                br.close();
+
+                String raw = sb.toString().trim();
+                if (!raw.startsWith("{")) return; // Ignore HTML challenge pages safely
+                JSONObject cfg = new JSONObject(raw);
+                mainHandler.post(() -> applyRemoteConfig(cfg));
+            } catch (Exception ignored) {
+            } finally {
+                if (conn != null) conn.disconnect();
+            }
+        });
+    }
+
+    private void applyRemoteConfig(JSONObject cfg) {
+        if (isFinishing() || isDestroyed()) return;
+
+        // 1. Optional Maintenance Mode
+        JSONObject maint = cfg.optJSONObject("maintenance");
+        if (maint != null && maint.optBoolean("enabled", false)) {
+            String msg = maint.optString("message", "Article is temporarily under maintenance. Please check back soon.");
+            showOverlay("Maintenance", msg, true);
+        }
+
+        // 2. Optional Remote Announcement / Promo Banner
+        JSONObject banner = cfg.optJSONObject("banner");
+        if (banner != null && banner.optBoolean("enabled", false)) {
+            String text = banner.optString("text", "");
+            String link = banner.optString("url", "");
+            String bg = banner.optString("bg_color", "#2563EB");
+            if (!text.isEmpty()) {
+                remoteBannerText.setText(text);
+                try { remoteBanner.setBackgroundColor(Color.parseColor(bg)); } catch (Exception ignored) {}
+                remoteBanner.setVisibility(View.VISIBLE);
+                if (!link.isEmpty()) {
+                    remoteBannerText.setOnClickListener(v -> openExternal(Uri.parse(link)));
+                } else {
+                    remoteBannerText.setOnClickListener(null);
+                }
+            }
+        } else {
+            remoteBanner.setVisibility(View.GONE);
+        }
+
+        // 3. In-App Update Check
+        JSONObject upd = cfg.optJSONObject("update");
+        if (upd != null) {
+            int latestCode = upd.optInt("latest_version_code", BuildConfig.VERSION_CODE);
+            String latestName = upd.optString("latest_version_name", "New Version");
+            String notes = upd.optString("notes", "A new version of Article is ready.");
+            String apkUrl = upd.optString("apk_url", DEFAULT_START_URL);
+            boolean force = upd.optBoolean("force", false);
+
+            if (latestCode > BuildConfig.VERSION_CODE && !apkUrl.isEmpty()) {
+                AlertDialog.Builder b = new AlertDialog.Builder(this)
+                        .setTitle("Update available (" + latestName + ")")
+                        .setMessage(notes)
+                        .setPositiveButton("Update", (d, w) -> openExternal(Uri.parse(apkUrl)));
+                if (!force) {
+                    b.setNegativeButton("Later", null);
+                } else {
+                    b.setCancelable(false);
+                }
+                b.show();
+            }
+        }
+    }
+
+    public class ArticleJsBridge {
+        @JavascriptInterface
+        public String getApiBase() {
+            return "https://api.uzarticle.online";
+        }
+
+        @JavascriptInterface
+        public String getVersion() {
+            return BuildConfig.VERSION_NAME;
+        }
+
+        @JavascriptInterface
+        public int getVersionCode() {
+            return BuildConfig.VERSION_CODE;
+        }
+
+        @JavascriptInterface
+        public void checkUpdate() {
+            mainHandler.post(MainActivity.this::fetchRemoteConfig);
+        }
+
+        @JavascriptInterface
+        public void openExternal(String url) {
+            if (url != null && !url.isEmpty()) {
+                mainHandler.post(() -> MainActivity.this.openExternal(Uri.parse(url)));
+            }
+        }
+
+        @JavascriptInterface
+        public void share(String title, String text) {
+            mainHandler.post(() -> {
+                Intent i = new Intent(Intent.ACTION_SEND);
+                i.setType("text/plain");
+                i.putExtra(Intent.EXTRA_SUBJECT, title == null ? "Article" : title);
+                i.putExtra(Intent.EXTRA_TEXT, text == null ? DEFAULT_START_URL : text);
+                startActivity(Intent.createChooser(i, "Share"));
+            });
+        }
+    }
+
+    private void openExternal(Uri uri) {
+        try {
+            startActivity(new Intent(Intent.ACTION_VIEW, uri));
+        } catch (Exception ignored) {
+        }
+    }
+
+    @Override
+    protected void onSaveInstanceState(Bundle outState) {
+        super.onSaveInstanceState(outState);
+        webView.saveState(outState);
+    }
+
+    @Override
+    public void onBackPressed() {
+        if (webView.canGoBack()) {
+            webView.goBack();
+        } else {
+            super.onBackPressed();
+        }
+    }
+}

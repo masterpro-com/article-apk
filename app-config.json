@@ -1,0 +1,19 @@
+{
+  "update": {
+    "latest_version_code": 1,
+    "latest_version_name": "1.0.0",
+    "force": false,
+    "notes": "Bug fixes and faster loading.",
+    "apk_url": "https://uzarticle.online/Article.apk"
+  },
+  "banner": {
+    "enabled": false,
+    "text": "Invite friends and earn +50 Coins on r.uzarticle.online",
+    "url": "https://r.uzarticle.online",
+    "bg_color": "#2563EB"
+  },
+  "maintenance": {
+    "enabled": false,
+    "message": "Article is temporarily under maintenance. Please check back soon."
+  }
+}
