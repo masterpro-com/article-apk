@@ -2,8 +2,11 @@ package online.uzarticle.app;
 
 import android.annotation.SuppressLint;
 import android.app.AlertDialog;
+import android.content.Context;
 import android.content.Intent;
 import android.graphics.Color;
+import android.net.ConnectivityManager;
+import android.net.NetworkCapabilities;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
@@ -20,13 +23,11 @@ import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.Button;
 import android.widget.LinearLayout;
-import android.widget.ProgressBar;
 import android.widget.TextView;
 
 import androidx.activity.result.ActivityResultLauncher;
 import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.appcompat.app.AppCompatActivity;
-import androidx.swiperefreshlayout.widget.SwipeRefreshLayout;
 
 import org.json.JSONObject;
 
@@ -39,12 +40,9 @@ import java.util.concurrent.Executors;
 public class MainActivity extends AppCompatActivity {
 
     private static final String DEFAULT_START_URL = "https://uzarticle.online";
-    // Change this URL if you host app-config.json on R2 / GitHub / Cloudflare Pages
     private static final String REMOTE_CONFIG_URL = "https://api.uzarticle.online/v1/app-config";
 
     private WebView webView;
-    private SwipeRefreshLayout swipeRefresh;
-    private ProgressBar progressBar;
     private LinearLayout remoteBanner;
     private TextView remoteBannerText;
     private TextView remoteBannerClose;
@@ -83,10 +81,9 @@ public class MainActivity extends AppCompatActivity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         setContentView(R.layout.activity_main);
+        DataTracker.syncTraffic(this);
 
         webView = findViewById(R.id.webView);
-        swipeRefresh = findViewById(R.id.swipeRefresh);
-        progressBar = findViewById(R.id.progressBar);
         remoteBanner = findViewById(R.id.remoteBanner);
         remoteBannerText = findViewById(R.id.remoteBannerText);
         remoteBannerClose = findViewById(R.id.remoteBannerClose);
@@ -99,9 +96,15 @@ public class MainActivity extends AppCompatActivity {
         overlayRetryBtn.setOnClickListener(v -> {
             pageHasError = false;
             overlayPanel.setVisibility(View.GONE);
+            applyCacheMode();
             webView.loadUrl(activeStartUrl);
             fetchRemoteConfig();
         });
+
+        webView.setOverScrollMode(View.OVER_SCROLL_NEVER);
+        webView.setVerticalScrollBarEnabled(false);
+        webView.setHorizontalScrollBarEnabled(false);
+        webView.setBackgroundColor(Color.parseColor("#0B1F3A"));
 
         WebSettings s = webView.getSettings();
         s.setJavaScriptEnabled(true);
@@ -112,16 +115,13 @@ public class MainActivity extends AppCompatActivity {
         s.setMediaPlaybackRequiresUserGesture(false);
         s.setSupportMultipleWindows(false);
         s.setAllowFileAccess(true);
-        s.setCacheMode(WebSettings.LOAD_DEFAULT);
+        applyCacheMode();
 
         webView.addJavascriptInterface(new ArticleJsBridge(), "ArticleApp");
 
         CookieManager cm = CookieManager.getInstance();
         cm.setAcceptCookie(true);
         cm.setAcceptThirdPartyCookies(webView, true);
-
-        swipeRefresh.setOnRefreshListener(() -> webView.reload());
-        swipeRefresh.setOnChildScrollUpCallback((parent, child) -> webView.getScrollY() > 0);
 
         webView.setWebViewClient(new WebViewClient() {
             @Override
@@ -142,9 +142,15 @@ public class MainActivity extends AppCompatActivity {
             }
 
             @Override
+            public void onLoadResource(WebView view, String url) {
+                super.onLoadResource(view, url);
+                DataTracker.recordResource(MainActivity.this, url);
+            }
+
+            @Override
             public void onPageFinished(WebView view, String url) {
-                swipeRefresh.setRefreshing(false);
                 CookieManager.getInstance().flush();
+                DataTracker.syncTraffic(MainActivity.this);
                 if (!pageHasError && overlayPanel.getVisibility() == View.VISIBLE
                         && !"Maintenance".equals(overlayTitle.getText().toString())) {
                     overlayPanel.setVisibility(View.GONE);
@@ -155,23 +161,12 @@ public class MainActivity extends AppCompatActivity {
             public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
                 if (request.isForMainFrame()) {
                     pageHasError = true;
-                    swipeRefresh.setRefreshing(false);
                     showOverlay("No internet connection", "Please check your connection and tap Retry.", true);
                 }
             }
         });
 
         webView.setWebChromeClient(new WebChromeClient() {
-            @Override
-            public void onProgressChanged(WebView view, int newProgress) {
-                if (newProgress < 100) {
-                    progressBar.setVisibility(View.VISIBLE);
-                    progressBar.setProgress(newProgress);
-                } else {
-                    progressBar.setVisibility(View.GONE);
-                }
-            }
-
             @Override
             public boolean onShowFileChooser(WebView view, ValueCallback<Uri[]> callback, FileChooserParams params) {
                 if (filePathCallback != null) filePathCallback.onReceiveValue(null);
@@ -195,6 +190,38 @@ public class MainActivity extends AppCompatActivity {
         fetchRemoteConfig();
     }
 
+    @Override
+    protected void onResume() {
+        super.onResume();
+        DataTracker.syncTraffic(this);
+    }
+
+    @Override
+    protected void onPause() {
+        DataTracker.syncTraffic(this);
+        super.onPause();
+    }
+
+    private void applyCacheMode() {
+        WebSettings s = webView.getSettings();
+        if (isNetworkAvailable()) {
+            s.setCacheMode(WebSettings.LOAD_DEFAULT);
+        } else {
+            s.setCacheMode(WebSettings.LOAD_CACHE_ELSE_NETWORK);
+        }
+    }
+
+    private boolean isNetworkAvailable() {
+        ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+        if (cm == null) return false;
+        NetworkCapabilities caps = cm.getNetworkCapabilities(cm.getActiveNetwork());
+        return caps != null && (
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) ||
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+        );
+    }
+
     private void showOverlay(String title, String message, boolean showRetry) {
         overlayTitle.setText(title);
         overlayMessage.setText(message);
@@ -203,6 +230,7 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void fetchRemoteConfig() {
+        if (!isNetworkAvailable()) return;
         Executors.newSingleThreadExecutor().execute(() -> {
             HttpURLConnection conn = null;
             try {
@@ -220,7 +248,7 @@ public class MainActivity extends AppCompatActivity {
                 br.close();
 
                 String raw = sb.toString().trim();
-                if (!raw.startsWith("{")) return; // Ignore HTML challenge pages safely
+                if (!raw.startsWith("{")) return;
                 JSONObject cfg = new JSONObject(raw);
                 mainHandler.post(() -> applyRemoteConfig(cfg));
             } catch (Exception ignored) {
@@ -233,14 +261,12 @@ public class MainActivity extends AppCompatActivity {
     private void applyRemoteConfig(JSONObject cfg) {
         if (isFinishing() || isDestroyed()) return;
 
-        // 1. Optional Maintenance Mode
         JSONObject maint = cfg.optJSONObject("maintenance");
         if (maint != null && maint.optBoolean("enabled", false)) {
             String msg = maint.optString("message", "Article is temporarily under maintenance. Please check back soon.");
             showOverlay("Maintenance", msg, true);
         }
 
-        // 2. Optional Remote Announcement / Promo Banner
         JSONObject banner = cfg.optJSONObject("banner");
         if (banner != null && banner.optBoolean("enabled", false)) {
             String text = banner.optString("text", "");
@@ -260,7 +286,6 @@ public class MainActivity extends AppCompatActivity {
             remoteBanner.setVisibility(View.GONE);
         }
 
-        // 3. In-App Update Check
         JSONObject upd = cfg.optJSONObject("update");
         if (upd != null) {
             int latestCode = upd.optInt("latest_version_code", BuildConfig.VERSION_CODE);
@@ -298,6 +323,19 @@ public class MainActivity extends AppCompatActivity {
         @JavascriptInterface
         public int getVersionCode() {
             return BuildConfig.VERSION_CODE;
+        }
+
+        @JavascriptInterface
+        public void openDataStorage() {
+            mainHandler.post(() -> startActivity(new Intent(MainActivity.this, DataStorageActivity.class)));
+        }
+
+        @JavascriptInterface
+        public void clearCache() {
+            mainHandler.post(() -> {
+                webView.clearCache(true);
+                DataTracker.clearCache(MainActivity.this);
+            });
         }
 
         @JavascriptInterface

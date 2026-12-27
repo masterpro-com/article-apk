@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="data_storage"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/shortcut_data_storage"
+        android:shortcutLongLabel="@string/shortcut_data_storage">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="online.uzarticle.app"
+            android:targetClass="online.uzarticle.app.DataStorageActivity" />
+    </shortcut>
+</shortcuts>
