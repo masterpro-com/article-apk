@@ -20,9 +20,9 @@ import java.util.Locale;
 
 public class DataStorageActivity extends AppCompatActivity {
 
-    private TextView tvTotalStorage, tvCacheSize, tvTotalRx, tvTotalTx, tvLastUpdated;
+    private TextView tvTotalStorage, tvCacheSize, tvTotalRx, tvTotalTx, tvLastUpdated, tvDownloadsTotal;
     private UsageBarChartView barChart;
-    private LinearLayout categoryContainer, logContainer;
+    private LinearLayout categoryContainer, logContainer, downloadsContainer;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -40,6 +40,8 @@ public class DataStorageActivity extends AppCompatActivity {
         barChart = findViewById(R.id.barChart);
         categoryContainer = findViewById(R.id.categoryContainer);
         logContainer = findViewById(R.id.logContainer);
+        tvDownloadsTotal = findViewById(R.id.tvDownloadsTotal);
+        downloadsContainer = findViewById(R.id.downloadsContainer);
 
         Button btnClearCache = findViewById(R.id.btnClearCache);
         Button btnResetStats = findViewById(R.id.btnResetStats);
@@ -101,6 +103,9 @@ public class DataStorageActivity extends AppCompatActivity {
 
         // Category breakdown (weighted proportionally against total RX for MB estimate)
         renderCategories(DataTracker.getCategoryCounts(this), DataTracker.getTotalRx(this));
+
+        // Offline media downloads
+        renderDownloads(DownloadStore.list(this));
 
         // Recent items table
         renderLogs(DataTracker.getRecentLogs(this));
@@ -178,6 +183,71 @@ public class DataStorageActivity extends AppCompatActivity {
 
             row.addView(barTrack);
             categoryContainer.addView(row);
+        }
+    }
+
+    private void renderDownloads(JSONArray items) {
+        downloadsContainer.removeAllViews();
+        tvDownloadsTotal.setText(DataTracker.formatBytes(DownloadStore.getTotalBytes(this)) + " saved offline");
+        if (items.length() == 0) {
+            TextView empty = new TextView(this);
+            empty.setText("No offline media downloaded yet. Tap Download on any Media lesson inside the app.");
+            empty.setTextColor(Color.parseColor("#94A3B8"));
+            empty.setTextSize(13f);
+            downloadsContainer.addView(empty);
+            return;
+        }
+        float d = getResources().getDisplayMetrics().density;
+        for (int i = 0; i < items.length(); i++) {
+            JSONObject obj = items.optJSONObject(i);
+            if (obj == null) continue;
+            final String id = obj.optString("id", "");
+
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setPadding(0, (int) (7 * d), 0, (int) (7 * d));
+
+            LinearLayout left = new LinearLayout(this);
+            left.setOrientation(LinearLayout.VERTICAL);
+
+            TextView title = new TextView(this);
+            title.setText(obj.optString("title", "Media file"));
+            title.setTextColor(Color.parseColor("#F1F5F9"));
+            title.setTextSize(13f);
+            title.setSingleLine(true);
+            left.addView(title);
+
+            TextView meta = new TextView(this);
+            meta.setText(obj.optString("type", "media") + "  •  "
+                    + DataTracker.formatBytes(obj.optLong("bytes", 0)) + "  •  "
+                    + DataTracker.formatTimestamp(obj.optLong("time", 0)));
+            meta.setTextColor(Color.parseColor("#94A3B8"));
+            meta.setTextSize(11f);
+            left.addView(meta);
+
+            row.addView(left, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+            TextView del = new TextView(this);
+            del.setText("Delete");
+            del.setTextColor(Color.parseColor("#F87171"));
+            del.setTextSize(12f);
+            del.setPadding((int) (10 * d), (int) (6 * d), (int) (4 * d), (int) (6 * d));
+            del.setOnClickListener(v -> {
+                DownloadStore.delete(this, id);
+                Toast.makeText(this, "Deleted offline file", Toast.LENGTH_SHORT).show();
+                renderAll();
+            });
+            row.addView(del);
+
+            downloadsContainer.addView(row);
+
+            if (i < items.length() - 1) {
+                View div = new View(this);
+                div.setBackgroundColor(Color.parseColor("#1E3A5F"));
+                downloadsContainer.addView(div, new LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT, 1));
+            }
         }
     }
 

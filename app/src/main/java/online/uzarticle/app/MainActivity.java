@@ -27,7 +27,11 @@ import android.widget.TextView;
 
 import androidx.activity.result.ActivityResultLauncher;
 import androidx.activity.result.contract.ActivityResultContracts;
+import androidx.annotation.NonNull;
 import androidx.appcompat.app.AppCompatActivity;
+import androidx.biometric.BiometricManager;
+import androidx.biometric.BiometricPrompt;
+import androidx.core.content.ContextCompat;
 
 import org.json.JSONObject;
 
@@ -55,6 +59,9 @@ public class MainActivity extends AppCompatActivity {
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private String activeStartUrl = DEFAULT_START_URL;
     private boolean pageHasError = false;
+    private boolean unlockedThisSession = false;
+    private static final String SEC_PREFS = "article_security";
+    private static final String KEY_BIO = "biometric_enabled";
 
     private final ActivityResultLauncher<Intent> fileChooserLauncher =
             registerForActivityResult(new ActivityResultContracts.StartActivityForResult(), result -> {
@@ -188,6 +195,7 @@ public class MainActivity extends AppCompatActivity {
         }
 
         fetchRemoteConfig();
+        maybePromptBiometric();
     }
 
     @Override
@@ -339,6 +347,44 @@ public class MainActivity extends AppCompatActivity {
         }
 
         @JavascriptInterface
+        public void downloadMedia(String id, String title, String url, String type) {
+            DownloadStore.download(MainActivity.this, id, title, url, type);
+        }
+
+        @JavascriptInterface
+        public String getDownloadsJson() {
+            return DownloadStore.list(MainActivity.this).toString();
+        }
+
+        @JavascriptInterface
+        public boolean deleteDownload(String id) {
+            return DownloadStore.delete(MainActivity.this, id);
+        }
+
+        @JavascriptInterface
+        public void updateWidget(int streak, int coins, String word, String meaning) {
+            mainHandler.post(() -> ArticleWidgetProvider.saveAndRefresh(MainActivity.this, streak, coins, word, meaning));
+        }
+
+        @JavascriptInterface
+        public boolean isBiometricAvailable() {
+            return isBiometricAvailableInternal();
+        }
+
+        @JavascriptInterface
+        public boolean isBiometricEnabled() {
+            return isBiometricEnabledInternal();
+        }
+
+        @JavascriptInterface
+        public void setBiometricEnabled(boolean enabled) {
+            getSharedPreferences(SEC_PREFS, Context.MODE_PRIVATE).edit()
+                    .putBoolean(KEY_BIO, enabled)
+                    .apply();
+            if (enabled) unlockedThisSession = true;
+        }
+
+        @JavascriptInterface
         public void checkUpdate() {
             mainHandler.post(MainActivity.this::fetchRemoteConfig);
         }
@@ -360,6 +406,51 @@ public class MainActivity extends AppCompatActivity {
                 startActivity(Intent.createChooser(i, "Share"));
             });
         }
+    }
+
+    private boolean isBiometricAvailableInternal() {
+        BiometricManager bm = BiometricManager.from(this);
+        int res = bm.canAuthenticate(
+                BiometricManager.Authenticators.BIOMETRIC_WEAK |
+                BiometricManager.Authenticators.DEVICE_CREDENTIAL
+        );
+        return res == BiometricManager.BIOMETRIC_SUCCESS;
+    }
+
+    private boolean isBiometricEnabledInternal() {
+        return getSharedPreferences(SEC_PREFS, Context.MODE_PRIVATE).getBoolean(KEY_BIO, false);
+    }
+
+    private void maybePromptBiometric() {
+        if (unlockedThisSession || !isBiometricEnabledInternal() || !isBiometricAvailableInternal()) {
+            return;
+        }
+        webView.setVisibility(View.INVISIBLE);
+        BiometricPrompt prompt = new BiometricPrompt(
+                this,
+                ContextCompat.getMainExecutor(this),
+                new BiometricPrompt.AuthenticationCallback() {
+                    @Override
+                    public void onAuthenticationSucceeded(@NonNull BiometricPrompt.AuthenticationResult result) {
+                        unlockedThisSession = true;
+                        webView.setVisibility(View.VISIBLE);
+                    }
+
+                    @Override
+                    public void onAuthenticationError(int errorCode, @NonNull CharSequence errString) {
+                        finish();
+                    }
+                }
+        );
+        BiometricPrompt.PromptInfo info = new BiometricPrompt.PromptInfo.Builder()
+                .setTitle("Unlock Article")
+                .setSubtitle("Verify your identity to continue")
+                .setAllowedAuthenticators(
+                        BiometricManager.Authenticators.BIOMETRIC_WEAK |
+                        BiometricManager.Authenticators.DEVICE_CREDENTIAL
+                )
+                .build();
+        prompt.authenticate(info);
     }
 
     private void openExternal(Uri uri) {
